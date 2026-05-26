@@ -5,19 +5,14 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 from WA_code import (
-    load_aggregated_visits_from_todos,
-    load_vb_total_visits,
-    load_metrics_table_from_todos,
-    load_metrics_table_from_vb,
     load_site_performance_frames_from_todos,
     load_vb_performance_frame,
-    sum_unique_visitors_from_todos,
-    sum_vb_unique_visitors,
 )
 
 BASE_DIR = Path(__file__).parent
 TODOS_FILE = BASE_DIR / 'AW_TODOS.xlsx'
 VB_FILE = BASE_DIR / 'AW_VB.xlsx'
+ENGAGEMENT_FILE = BASE_DIR / 'EngagementOverview-thegolflabmx.com_metropoligolfcenter.com-(999)-(2026_02-2026_04).xlsx'
 VB_SOURCE = 'AW_VB'
 VB_DISPLAY_NAME = 'vistaalbosque.com'
 
@@ -181,36 +176,34 @@ def display_series_name(series_name: str) -> str:
 
 @st.cache_data(show_spinner=False)
 def load_dashboard_data() -> tuple[pd.DataFrame, pd.DataFrame]:
-    todos_visits_df = load_aggregated_visits_from_todos(TODOS_FILE)
-    vb_total_df = load_vb_total_visits(VB_FILE)
-    combined_df = pd.merge(
-        todos_visits_df,
-        vb_total_df,
-        on='Date',
-        how='outer',
-        validate='one_to_one',
-    ).sort_values('Date')
-    combined_df = combined_df.set_index('Date').fillna(0)
+    source_frames = load_source_frames()
 
-    todos_unique_sums = sum_unique_visitors_from_todos(TODOS_FILE)
-    vb_unique_sums = sum_vb_unique_visitors(VB_FILE)
-    unique_sums = pd.concat([todos_unique_sums, vb_unique_sums], ignore_index=True)
-    unique_sums = unique_sums.sort_values('sum', ascending=False).reset_index(drop=True)
+    visit_frames = []
+    unique_rows = []
+    for source, df in source_frames.items():
+        visits_column = metric_source_to_visit_column(source)
+        unique_series = metric_source_to_unique_series(source)
+        visit_frames.append(df[['Date', 'Visits']].rename(columns={'Visits': visits_column}))
+        unique_rows.append({
+            'series': unique_series,
+            'sum': df['Unique Visitors'].sum() if 'Unique Visitors' in df.columns else 0,
+        })
 
+    combined_df = visit_frames[0]
+    for frame in visit_frames[1:]:
+        combined_df = pd.merge(combined_df, frame, on='Date', how='outer', validate='one_to_one')
+    combined_df = combined_df.sort_values('Date').set_index('Date').fillna(0)
+
+    unique_sums = pd.DataFrame(unique_rows).sort_values('sum', ascending=False).reset_index(drop=True)
     return combined_df, unique_sums
 
 
 @st.cache_data(show_spinner=False)
-def load_metrics_data() -> pd.DataFrame:
-    metrics_todos = load_metrics_table_from_todos(TODOS_FILE)
-    metrics_vb = load_metrics_table_from_vb(VB_FILE)
-    metrics_combined = pd.concat([metrics_todos, metrics_vb], ignore_index=True)
-    return metrics_combined.sort_values('Source').reset_index(drop=True)
-
-
-@st.cache_data(show_spinner=False)
 def load_source_frames() -> dict[str, pd.DataFrame]:
-    source_frames = load_site_performance_frames_from_todos(TODOS_FILE)
+    source_frames: dict[str, pd.DataFrame] = {}
+    for workbook in [TODOS_FILE, ENGAGEMENT_FILE]:
+        if workbook.exists():
+            source_frames.update(load_site_performance_frames_from_todos(workbook))
     source_frames[VB_SOURCE] = load_vb_performance_frame(VB_FILE)
     return source_frames
 
@@ -682,9 +675,8 @@ def render_kpi_cards(kpi_cards: list[dict[str, object]]) -> None:
 
 def render_filters(
     combined_df: pd.DataFrame,
-    metrics_combined: pd.DataFrame,
+    available_sources: list[str],
 ) -> tuple[pd.Timestamp, pd.Timestamp, list[str]]:
-    available_sources = metrics_combined['Source'].tolist()
     display_options = {display_source_name(source): source for source in available_sources}
     min_date = combined_df.index.min().date()
     max_date = combined_df.index.max().date()
@@ -719,13 +711,15 @@ def render_filters(
 
 def render_dashboard() -> None:
     combined_df, unique_sums = load_dashboard_data()
-    metrics_combined = load_metrics_data()
     source_frames = load_source_frames()
 
     render_executive_summary(source_frames)
     st.markdown("<div style='height:18px;'></div>", unsafe_allow_html=True)
 
-    start_date, end_date, selected_sources = render_filters(combined_df, metrics_combined)
+    start_date, end_date, selected_sources = render_filters(
+        combined_df,
+        sorted(source_frames.keys()),
+    )
 
     selected_visit_columns = [
         column_name
@@ -734,6 +728,7 @@ def render_dashboard() -> None:
         if column_name in combined_df.columns
     ]
     filtered_combined_df = combined_df.loc[start_date:end_date, selected_visit_columns]
+    display_combined_df = filtered_combined_df.rename(columns=display_series_name)
 
     selected_unique_series = [metric_source_to_unique_series(source) for source in selected_sources]
     filtered_unique_sums = unique_sums[unique_sums['series'].isin(selected_unique_series)].copy()
@@ -751,7 +746,7 @@ def render_dashboard() -> None:
     if filtered_combined_df.empty or not selected_visit_columns:
         st.info('No hay series disponibles para los filtros seleccionados.')
     else:
-        st.line_chart(filtered_combined_df)
+        st.line_chart(display_combined_df)
     close_chart_shell()
 
     st.subheader('Unique Visitors y Métricas')
